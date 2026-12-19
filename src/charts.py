@@ -14,6 +14,11 @@ PLOTLY_CONFIG: dict[str, object] = {
     "displaylogo": False,
     "responsive": True,
     "modeBarButtonsToRemove": [
+        "zoom2d",
+        "pan2d",
+        "zoomIn2d",
+        "zoomOut2d",
+        "resetScale2d",
         "select2d",
         "lasso2d",
         "autoScale2d",
@@ -65,16 +70,47 @@ def _compute_y_bounds(spec: IndicatorSpec, series: pd.Series) -> tuple[float, fl
     return lo - pad, hi + pad
 
 
+def _hline_shape(y: float, **line: object) -> dict[str, object]:
+    """Full-width horizontal line as a raw layout shape dict (avoids slow `fig.add_hline`)."""
+    opacity = line.pop("opacity", None)
+    shape: dict[str, object] = {
+        "type": "line",
+        "xref": "x domain",
+        "x0": 0,
+        "x1": 1,
+        "yref": "y",
+        "y0": y,
+        "y1": y,
+        "layer": "below",
+        "line": line,
+    }
+    if opacity is not None:
+        shape["opacity"] = opacity
+    return shape
+
+
+def _zone_indices(spec: IndicatorSpec, values: np.ndarray) -> np.ndarray:
+    """Vectorized equivalent of `classify_zone` (zones are contiguous, low-inclusive / high-exclusive)."""
+    upper_bounds = np.array([z.high for z in spec.zones[:-1]], dtype=np.float64)
+    return np.searchsorted(upper_bounds, values, side="right")
+
+
 def build_regime_timeseries_chart(
     spec: IndicatorSpec,
     window_series: pd.Series,
     metrics: IndicatorMetrics,
 ) -> go.Figure:
-    """Main historical series chart with shaded regime bands and equilibrium anchor."""
+    """Main historical series chart with shaded regime bands and equilibrium anchor.
+
+    Shapes/annotations are assembled as plain dicts and applied in a single `update_layout`
+    call: Plotly's `add_hrect` / `add_hline` / `add_annotation` re-validate the whole layout on
+    every call and used to account for ~70% of the build time.
+    """
     y_min, y_max = _compute_y_bounds(spec, window_series)
     y_span = max(y_max - y_min, 1e-6)
 
-    fig = go.Figure()
+    shapes: list[dict[str, object]] = []
+    annotations: list[dict[str, object]] = []
 
     # Shaded horizontal regime bands clipped to visible Y bounds
     for zone in spec.zones:
@@ -83,84 +119,82 @@ def build_regime_timeseries_chart(
         if z_hi <= z_lo:
             continue
 
-        fig.add_hrect(
-            y0=z_lo,
-            y1=z_hi,
-            fillcolor=zone.band_fill,
-            line_width=0,
-            layer="below",
+        shapes.append(
+            {
+                "type": "rect",
+                "xref": "x domain",
+                "x0": 0,
+                "x1": 1,
+                "yref": "y",
+                "y0": z_lo,
+                "y1": z_hi,
+                "fillcolor": zone.band_fill,
+                "line": {"width": 0},
+                "layer": "below",
+            }
         )
 
         # Subtle threshold divider line at zone upper bound
         if zone.high is not None and y_min < zone.high < y_max:
-            fig.add_hline(
-                y=zone.high,
-                line_color="rgba(148, 163, 184, 0.18)",
-                line_width=1,
-                layer="below",
-            )
+            shapes.append(_hline_shape(zone.high, color="rgba(148, 163, 184, 0.18)", width=1))
 
         # Right-aligned minimalist zone label anchored at top-right of band to avoid colliding with the line
         if (z_hi - z_lo) / y_span >= 0.085:
-            fig.add_annotation(
-                xref="paper",
-                x=0.992,
-                y=z_hi,
-                yshift=-6,
-                text=zone.name,
-                showarrow=False,
-                xanchor="right",
-                yanchor="top",
-                bgcolor="rgba(11, 15, 23, 0.70)",
-                borderpad=2,
-                font={
-                    "size": 10.5,
-                    "color": zone.accent if zone.level == metrics.current_zone.level else "rgba(156, 163, 175, 0.68)",
-                },
+            annotations.append(
+                {
+                    "xref": "paper",
+                    "x": 0.992,
+                    "y": z_hi,
+                    "yshift": -6,
+                    "text": zone.name,
+                    "showarrow": False,
+                    "xanchor": "right",
+                    "yanchor": "top",
+                    "bgcolor": "rgba(11, 15, 23, 0.70)",
+                    "borderpad": 2,
+                    "font": {
+                        "size": 10.5,
+                        "color": zone.accent if zone.level == metrics.current_zone.level else "rgba(156, 163, 175, 0.68)",
+                    },
+                }
             )
 
     # Structural equilibrium reference line
     if y_min <= spec.equilibrium_ref <= y_max:
-        fig.add_hline(
-            y=spec.equilibrium_ref,
-            line_color=PALETTE["accent"],
-            line_dash="dot",
-            line_width=1.25,
-            opacity=0.85,
-            layer="below",
+        shapes.append(
+            _hline_shape(spec.equilibrium_ref, color=PALETTE["accent"], dash="dot", width=1.25, opacity=0.85)
         )
 
     # Optional secondary reference line (e.g., 800 pb on HY OAS or 1.00 parity on EUR/USD)
     if spec.secondary_ref_line is not None:
         ref_val, ref_text = spec.secondary_ref_line
         if y_min < ref_val < y_max:
-            fig.add_hline(
-                y=ref_val,
-                line_color="rgba(148, 163, 184, 0.35)",
-                line_dash="dash",
-                line_width=1,
-                layer="below",
-            )
-            fig.add_annotation(
-                xref="paper",
-                x=0.01,
-                y=ref_val,
-                text=ref_text,
-                showarrow=False,
-                xanchor="left",
-                yanchor="bottom",
-                font={"size": 10, "color": "rgba(156, 163, 175, 0.65)"},
+            shapes.append(_hline_shape(ref_val, color="rgba(148, 163, 184, 0.35)", dash="dash", width=1))
+            annotations.append(
+                {
+                    "xref": "paper",
+                    "x": 0.01,
+                    "y": ref_val,
+                    "text": ref_text,
+                    "showarrow": False,
+                    "xanchor": "left",
+                    "yanchor": "bottom",
+                    "font": {"size": 10, "color": "rgba(156, 163, 175, 0.65)"},
+                }
             )
 
-    # Custom hover text with Spanish formatting and active zone name per observation
-    zone_names = [classify_zone(spec, float(v)).name for v in window_series.to_numpy()]
-    formatted_vals = [spec.format_value(float(v)) for v in window_series.to_numpy()]
+    # Custom hover text with Spanish formatting and active zone name per observation (vectorized lookup)
+    values = window_series.to_numpy(dtype=np.float64)
+    zone_name_arr = np.array([z.name for z in spec.zones], dtype=object)
+    zone_names = zone_name_arr[_zone_indices(spec, values)]
+    formatted_vals = np.array([spec.format_value(v) for v in values.tolist()], dtype=object)
     custom_data = np.column_stack([formatted_vals, zone_names])
 
+    fig = go.Figure()
     fig.add_trace(
         go.Scatter(
             x=window_series.index,
-            y=window_series.to_numpy(dtype=np.float64),
+            y=values,
             mode="lines",
             name=spec.short_title,
             line={"color": PALETTE["line"], "width": 1.85},
@@ -192,6 +226,8 @@ def build_regime_timeseries_chart(
     layout = _base_layout(height=440, margin={"l": 10, "r": 14, "t": 14, "b": 14})
     layout["showlegend"] = False
     layout["hovermode"] = "x unified"
+    layout["shapes"] = shapes
+    layout["annotations"] = annotations
     layout["yaxis"].update(
         {
             "range": [y_min, y_max],

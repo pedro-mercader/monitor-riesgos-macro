@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import html
 
+import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 from src.analytics import IndicatorMetrics, compute_indicator_metrics, filter_window
@@ -193,6 +195,12 @@ CUSTOM_CSS = f"""
         justify-content: flex-end;
     }}
 
+    /* Hide Streamlit's injected fullscreen button in the Plotly modebar */
+    .modebar-btn[data-title="Fullscreen"],
+    .modebar-btn[data-title="Close fullscreen"] {{
+        display: none !important;
+    }}
+
     /* Compact warning strip */
     .notice-strip {{
         background: rgba(200, 162, 106, 0.08);
@@ -209,21 +217,63 @@ CUSTOM_CSS = f"""
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 
-@st.cache_data(ttl=6 * 3600, show_spinner=False)
+@st.cache_resource(ttl=15 * 60, max_entries=16, show_spinner=False)
 def _cached_load(
     refresh_nonce: int,
     force_refresh: bool,
     has_fred_key: bool,
     _fred_api_key: str | None,
 ) -> LoadAllResult:
+    # cache_resource (no pickle round-trip on every rerun). The short TTL is cheap because the
+    # loader serves the Parquet snapshot from disk and refreshes stale data in a background thread.
     _ = (refresh_nonce, has_fred_key)
     return load_all_indicators(force_refresh=force_refresh, fred_api_key=_fred_api_key)
 
 
+def _series_token(payload: SeriesPayload) -> tuple[str, str, int, str]:
+    """Cheap content fingerprint used as cache key for derived metrics/figures."""
+    s = payload.series
+    return (payload.indicator_key, payload.fetched_at.isoformat(), len(s), str(s.index[-1]))
+
+
+@st.cache_resource(max_entries=32, show_spinner=False)
+def _cached_metrics(spec_key: str, token: tuple, _series: pd.Series) -> IndicatorMetrics:
+    spec = INDICATOR_BY_KEY[spec_key]
+    return compute_indicator_metrics(spec, _series, _series)
+
+
+@st.cache_resource(max_entries=64, show_spinner=False)
+def _cached_chart(spec_key: str, window_key: str, token: tuple, _series: pd.Series) -> go.Figure:
+    # Streamlit's plotly_chart does not mutate the figure, so sharing the instance is safe.
+    spec = INDICATOR_BY_KEY[spec_key]
+    metrics = _cached_metrics(spec_key, token, _series)
+    return build_regime_timeseries_chart(spec, filter_window(_series, window_key), metrics)
+
+
 def _trigger_reload(force: bool = True) -> None:
-    st.cache_data.clear()
+    # Only drop the data cache (not every st.cache_* in the process); derived caches are keyed
+    # by a data fingerprint so they invalidate themselves.
+    _cached_load.clear()
     st.session_state["refresh_nonce"] = st.session_state.get("refresh_nonce", 0) + 1
     st.session_state["force_next_refresh"] = force
+
+
+def _import_uploaded_csv(spec: IndicatorSpec, uploaded) -> None:
+    """Import an uploaded CSV once. `st.file_uploader` keeps returning the same file on every
+    rerun, so without this guard `import → st.rerun()` would loop forever."""
+    if uploaded is None:
+        return
+    marker = f"{spec.key}:{uploaded.file_id}"
+    if st.session_state.get("last_imported_upload") == marker:
+        return
+    try:
+        import_csv_to_cache(spec, uploaded.getvalue().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        st.error(f"No se pudo importar el CSV: {exc}")
+        return
+    st.session_state["last_imported_upload"] = marker
+    _trigger_reload(force=False)
+    st.rerun()
 
 
 def _render_risk_card(spec: IndicatorSpec, metrics: IndicatorMetrics, payload: SeriesPayload) -> str:
@@ -347,33 +397,53 @@ def _render_fred_setup_panel(spec: IndicatorSpec, error_msg: str, key_prefix: st
             key=f"{key_prefix}_csv_upload",
             label_visibility="collapsed",
         )
-        if uploaded is not None:
-            try:
-                text = uploaded.getvalue().decode("utf-8", errors="replace")
-                import_csv_to_cache(spec, text)
-                _trigger_reload(force=False)
-                st.rerun()
-            except Exception as exc:
-                st.error(f"No se pudo importar el CSV: {exc}")
+        _import_uploaded_csv(spec, uploaded)
 
 
-def _render_indicator_tab(
-    spec: IndicatorSpec,
-    payload: SeriesPayload | None,
-    error_msg: str | None,
-    window_key: str,
-    metrics: IndicatorMetrics | None,
-) -> None:
-    if payload is None or metrics is None:
+@st.fragment
+def _render_chart_section(result: LoadAllResult) -> None:
+    """Chart toolbar + chart. Runs as a fragment so switching indicator/timeframe only reruns
+    this block (header, popover and summary cards are not re-executed or re-sent)."""
+    payloads = result.payloads
+    tab_options = [spec.tab_label for spec in INDICATORS]
+    tb_left, tb_right = st.columns([1.8, 1.0], vertical_alignment="center")
+    with tb_left:
+        picked_tab = st.segmented_control(
+            "Indicador",
+            options=tab_options,
+            default=st.session_state["active_tab_label"],
+            label_visibility="collapsed",
+            key="indicator_selector",
+        )
+        if picked_tab:
+            st.session_state["active_tab_label"] = picked_tab
+    with tb_right:
+        picked_window = st.segmented_control(
+            "Ventana temporal",
+            options=list(WINDOW_OPTIONS),
+            default=st.session_state["active_window"],
+            label_visibility="collapsed",
+            key="window_selector",
+        )
+        if picked_window:
+            st.session_state["active_window"] = picked_window
+
+    active_spec = next(
+        (s for s in INDICATORS if s.tab_label == st.session_state["active_tab_label"]),
+        INDICATORS[0],
+    )
+    window_key = st.session_state["active_window"]
+    active_payload = payloads.get(active_spec.key)
+
+    if active_payload is None:
         _render_fred_setup_panel(
-            spec,
-            error_msg or f"Sin datos disponibles para {spec.short_title}.",
-            key_prefix=f"tab_{spec.key}",
+            active_spec,
+            result.errors.get(active_spec.key) or f"Sin datos disponibles para {active_spec.short_title}.",
+            key_prefix=f"tab_{active_spec.key}",
         )
         return
 
-    window_series = filter_window(payload.series, window_key)
-    fig_ts = build_regime_timeseries_chart(spec, window_series, metrics)
+    fig_ts = _cached_chart(active_spec.key, window_key, _series_token(active_payload), active_payload.series)
     st.plotly_chart(fig_ts, width="stretch", config=PLOTLY_CONFIG)
 
 
@@ -441,13 +511,7 @@ def main() -> None:
                     type=["csv"],
                     key="popover_csv_upload",
                 )
-                if csv_file is not None:
-                    try:
-                        import_csv_to_cache(hy_spec, csv_file.getvalue().decode("utf-8", errors="replace"))
-                        _trigger_reload(force=False)
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Error CSV: {exc}")
+                _import_uploaded_csv(hy_spec, csv_file)
     with h_ref:
         if st.button("↻ Refrescar", width="stretch", help="Descargar datos más recientes"):
             _trigger_reload(force=True)
@@ -475,14 +539,13 @@ def main() -> None:
     # Top summary cards (3 columns — independent of chart timeframe)
     st.markdown("<div style='height:0.45rem;'></div>", unsafe_allow_html=True)
     card_cols = st.columns(3, gap="medium")
-    full_metrics: dict[str, IndicatorMetrics] = {}
     for col, spec in zip(card_cols, INDICATORS):
         with col:
             if spec.key in payloads:
-                s = payloads[spec.key].series
-                full_metrics[spec.key] = compute_indicator_metrics(spec, s, s)
+                payload = payloads[spec.key]
+                metrics = _cached_metrics(spec.key, _series_token(payload), payload.series)
                 st.markdown(
-                    _render_risk_card(spec, full_metrics[spec.key], payloads[spec.key]),
+                    _render_risk_card(spec, metrics, payload),
                     unsafe_allow_html=True,
                 )
             else:
@@ -493,48 +556,7 @@ def main() -> None:
 
     # Unified chart toolbar: indicator selector (left) + timeframe selector (right)
     st.markdown('<hr class="chart-divider" />', unsafe_allow_html=True)
-    tab_options = [spec.tab_label for spec in INDICATORS]
-    tb_left, tb_right = st.columns([1.8, 1.0], vertical_alignment="center")
-    with tb_left:
-        picked_tab = st.segmented_control(
-            "Indicador",
-            options=tab_options,
-            default=st.session_state["active_tab_label"],
-            label_visibility="collapsed",
-            key="indicator_selector",
-        )
-        if picked_tab:
-            st.session_state["active_tab_label"] = picked_tab
-    with tb_right:
-        picked_window = st.segmented_control(
-            "Ventana temporal",
-            options=list(WINDOW_OPTIONS),
-            default=st.session_state["active_window"],
-            label_visibility="collapsed",
-            key="window_selector",
-        )
-        if picked_window:
-            st.session_state["active_window"] = picked_window
-
-    active_spec = next(
-        (s for s in INDICATORS if s.tab_label == st.session_state["active_tab_label"]),
-        INDICATORS[0],
-    )
-    window_key = st.session_state["active_window"]
-
-    active_payload = payloads.get(active_spec.key)
-    active_metrics: IndicatorMetrics | None = None
-    if active_payload is not None:
-        win_series = filter_window(active_payload.series, window_key)
-        active_metrics = compute_indicator_metrics(active_spec, active_payload.series, win_series)
-
-    _render_indicator_tab(
-        active_spec,
-        active_payload,
-        result.errors.get(active_spec.key),
-        window_key,
-        active_metrics,
-    )
+    _render_chart_section(result)
 
 
 if __name__ == "__main__":

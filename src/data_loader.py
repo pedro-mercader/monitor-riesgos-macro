@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,6 +29,12 @@ ECB_CSV_URL = "https://data-api.ecb.europa.eu/service/data/{series_id}"
 FRED_API_OBSERVATIONS_URL = "https://api.stlouisfed.org/fred/series/observations"
 REQUEST_TIMEOUT: tuple[float, float] = (8.0, 25.0)
 ENV_FILE = BASE_DIR / ".env"
+
+# Stale-while-revalidate: an expired disk snapshot younger than this is served instantly while a
+# background thread refreshes it, so no user ever waits on a slow upstream API for routine refreshes.
+MAX_STALE_SERVE_HOURS = 72.0
+_BG_REFRESH_LOCK = threading.Lock()
+_BG_REFRESH_INFLIGHT: set[str] = set()
 
 
 class DataLoadError(RuntimeError):
@@ -260,8 +267,10 @@ def _save_to_cache(
     cache_dir.mkdir(parents=True, exist_ok=True)
     parquet_path, meta_path = _cache_paths(cache_dir, key)
 
-    tmp_parquet = parquet_path.with_suffix(".parquet.tmp")
-    tmp_meta = meta_path.with_suffix(".meta.json.tmp")
+    # Unique temp names so a background refresh and a user-forced refresh never collide
+    tag = f"{os.getpid()}.{threading.get_ident()}"
+    tmp_parquet = parquet_path.with_name(f"{parquet_path.name}.{tag}.tmp")
+    tmp_meta = meta_path.with_name(f"{meta_path.name}.{tag}.tmp")
 
     df = pd.DataFrame({"value": series.to_numpy(dtype=np.float64)}, index=series.index)
     df.to_parquet(tmp_parquet, engine="pyarrow")
@@ -456,12 +465,85 @@ def load_indicator(
     raise DataLoadError(f"No se pudo cargar {spec.short_title}: {detail}")
 
 
+def _refresh_in_background(
+    spec: IndicatorSpec,
+    *,
+    fred_api_key: str | None,
+    cache_dir: Path,
+    ttl_hours: float,
+) -> bool:
+    """Fire-and-forget live refresh of one indicator into the disk cache (deduplicated per key)."""
+    with _BG_REFRESH_LOCK:
+        if spec.key in _BG_REFRESH_INFLIGHT:
+            return False
+        _BG_REFRESH_INFLIGHT.add(spec.key)
+
+    def _run() -> None:
+        try:
+            load_indicator(
+                spec,
+                force_refresh=True,
+                fred_api_key=fred_api_key,
+                cache_dir=cache_dir,
+                ttl_hours=ttl_hours,
+            )
+        except Exception:
+            pass  # Keep serving the existing snapshot; next cycle will retry
+        finally:
+            with _BG_REFRESH_LOCK:
+                _BG_REFRESH_INFLIGHT.discard(spec.key)
+
+    threading.Thread(target=_run, name=f"refresh-{spec.key}", daemon=True).start()
+    return True
+
+
+def _load_indicator_fast(
+    spec: IndicatorSpec,
+    *,
+    force_refresh: bool,
+    fred_api_key: str | None,
+    cache_dir: Path,
+    ttl_hours: float,
+    stale_while_revalidate: bool,
+    max_stale_hours: float,
+) -> SeriesPayload:
+    """Serve from disk when possible (fresh, or moderately stale + background refresh); else block."""
+    if stale_while_revalidate and not force_refresh:
+        cached = _load_from_cache(cache_dir, spec.key)
+        if cached is not None:
+            c_series, c_source, c_fetched = cached
+            now = datetime.now(timezone.utc)
+            fresh = _is_cache_fresh(c_fetched, ttl_hours, now)
+            if fresh or _is_cache_fresh(c_fetched, max_stale_hours, now):
+                if not fresh:
+                    _refresh_in_background(
+                        spec, fred_api_key=fred_api_key, cache_dir=cache_dir, ttl_hours=ttl_hours
+                    )
+                return SeriesPayload(
+                    indicator_key=spec.key,
+                    series=c_series,
+                    source_label=c_source,
+                    fetched_at=c_fetched,
+                    from_cache=True,
+                    is_stale=not fresh,
+                )
+    return load_indicator(
+        spec,
+        force_refresh=force_refresh,
+        fred_api_key=fred_api_key,
+        cache_dir=cache_dir,
+        ttl_hours=ttl_hours,
+    )
+
+
 def load_all_indicators(
     *,
     force_refresh: bool = False,
     fred_api_key: str | None = None,
     cache_dir: Path = CACHE_DIR,
     ttl_hours: float = CACHE_TTL_HOURS,
+    stale_while_revalidate: bool = True,
+    max_stale_hours: float = MAX_STALE_SERVE_HOURS,
 ) -> LoadAllResult:
     """Load all 3 macro risk indicators concurrently without failing the whole app on 1 missing key."""
     payloads: dict[str, SeriesPayload] = {}
@@ -471,12 +553,14 @@ def load_all_indicators(
     with ThreadPoolExecutor(max_workers=len(INDICATORS)) as pool:
         futures = {
             spec.key: pool.submit(
-                load_indicator,
+                _load_indicator_fast,
                 spec,
                 force_refresh=force_refresh,
                 fred_api_key=fred_api_key,
                 cache_dir=cache_dir,
                 ttl_hours=ttl_hours,
+                stale_while_revalidate=stale_while_revalidate,
+                max_stale_hours=max_stale_hours,
             )
             for spec in INDICATORS
         }

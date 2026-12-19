@@ -205,6 +205,36 @@ class TestParsersCacheAndFallbacks:
         assert stale.warning is not None
         assert len(stale.series) == 10
 
+    def test_load_all_serves_stale_cache_and_refreshes_in_background(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+        from datetime import datetime, timedelta, timezone
+
+        import src.data_loader as dl
+
+        idx = pd.date_range("2024-01-02", periods=10, freq="B")
+        old_time = datetime.now(timezone.utc) - timedelta(hours=10)  # older than 6h TTL, younger than 72h
+        for spec in INDICATORS:
+            dl._save_to_cache(tmp_path, spec.key, pd.Series(np.linspace(1, 2, 10), index=idx), "test", old_time)
+
+        refreshed: list[str] = []
+        done = threading.Event()
+
+        def fake_load_indicator(spec, **kwargs):  # type: ignore[no-untyped-def]
+            assert kwargs["force_refresh"] is True
+            refreshed.append(spec.key)
+            if len(refreshed) == len(INDICATORS):
+                done.set()
+
+        monkeypatch.setattr(dl, "load_indicator", fake_load_indicator)
+        result = dl.load_all_indicators(cache_dir=tmp_path, ttl_hours=6.0)
+
+        assert set(result.payloads) == {s.key for s in INDICATORS}
+        assert all(p.from_cache and p.is_stale and p.warning is None for p in result.payloads.values())
+        assert done.wait(5.0)
+        assert sorted(refreshed) == sorted(s.key for s in INDICATORS)
+
     def test_hy_oas_raises_missing_key_when_unconfigured(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         import src.data_loader as dl
 
