@@ -1,0 +1,7 @@
+{
+  "indicator_key": "real_yield_20y",
+  "source_label": "US Treasury (20Y Real)",
+  "fetched_at": "2026-12-19T09:02:08.510644+00:00",
+  "last_obs_date": "2026-12-18",
+  "rows": 5604
+}

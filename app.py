@@ -75,13 +75,17 @@ CUSTOM_CSS = f"""
         border: 1px solid {PALETTE["border"]};
         border-radius: 10px;
         padding: 1.05rem 1.15rem 0.95rem 1.15rem;
-        transition: border-color 0.15s ease;
+        transition: border-color 0.15s ease, box-shadow 0.15s ease;
         display: flex;
         flex-direction: column;
         min-height: 214px;
     }}
     .risk-card:hover {{
         border-color: {PALETTE["border_strong"]};
+    }}
+    .risk-card-active {{
+        border-color: rgba(200, 162, 106, 0.58);
+        box-shadow: 0 0 0 1px rgba(200, 162, 106, 0.16), 0 10px 24px -14px rgba(0, 0, 0, 0.75);
     }}
     .risk-card-pending {{
         border-style: dashed;
@@ -192,9 +196,11 @@ CUSTOM_CSS = f"""
         margin: 0.95rem 0 0.75rem 0;
     }}
 
-    /* Align right-side segmented control flush right */
-    div[data-testid="stHorizontalBlock"] div[data-testid="stColumn"]:last-child div[data-testid="stButtonGroup"] {{
-        justify-content: flex-end;
+    /* Align right-side segmented control flush right on desktop only */
+    @media (min-width: 641px) {{
+        div[data-testid="stHorizontalBlock"] div[data-testid="stColumn"]:last-child div[data-testid="stButtonGroup"] {{
+            justify-content: flex-end;
+        }}
     }}
 
     /* Hide Streamlit's injected fullscreen button in the Plotly modebar */
@@ -218,6 +224,8 @@ CUSTOM_CSS = f"""
 
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
+TAB_OPTIONS: tuple[str, ...] = tuple(spec.tab_label for spec in INDICATORS)
+
 
 @st.cache_resource(ttl=15 * 60, max_entries=16, show_spinner=False)
 def _cached_load(
@@ -226,10 +234,15 @@ def _cached_load(
     has_fred_key: bool,
     _fred_api_key: str | None,
 ) -> LoadAllResult:
-    # cache_resource (no pickle round-trip on every rerun). The short TTL is cheap because the
-    # loader serves the Parquet snapshot from disk and refreshes stale data in a background thread.
+    # cache_resource (no pickle round-trip on every rerun). When a stale-while-revalidate
+    # background thread finishes updating the Parquet cache, it clears this resource cache
+    # immediately so the next interaction reads the fresh snapshot.
     _ = (refresh_nonce, has_fred_key)
-    return load_all_indicators(force_refresh=force_refresh, fred_api_key=_fred_api_key)
+    return load_all_indicators(
+        force_refresh=force_refresh,
+        fred_api_key=_fred_api_key,
+        on_background_refresh=lambda _key: _cached_load.clear(),
+    )
 
 
 def _series_token(payload: SeriesPayload) -> tuple[str, str, int, str]:
@@ -241,7 +254,7 @@ def _series_token(payload: SeriesPayload) -> tuple[str, str, int, str]:
 @st.cache_resource(max_entries=32, show_spinner=False)
 def _cached_metrics(spec_key: str, token: tuple, _series: pd.Series) -> IndicatorMetrics:
     spec = INDICATOR_BY_KEY[spec_key]
-    return compute_indicator_metrics(spec, _series, _series)
+    return compute_indicator_metrics(spec, _series)
 
 
 @st.cache_resource(max_entries=64, show_spinner=False)
@@ -253,11 +266,26 @@ def _cached_chart(spec_key: str, window_key: str, token: tuple, _series: pd.Seri
 
 
 def _trigger_reload(force: bool = True) -> None:
-    # Only drop the data cache (not every st.cache_* in the process); derived caches are keyed
-    # by a data fingerprint so they invalidate themselves.
     _cached_load.clear()
     st.session_state["refresh_nonce"] = st.session_state.get("refresh_nonce", 0) + 1
     st.session_state["force_next_refresh"] = force
+
+
+def _on_indicator_pill_change() -> None:
+    picked = st.session_state.get("indicator_selector")
+    if not picked:
+        # Guard against Streamlit segmented_control deselection when clicking the active pill
+        st.session_state["indicator_selector"] = st.session_state["active_tab_label"]
+    else:
+        st.session_state["active_tab_label"] = picked
+
+
+def _on_window_pill_change() -> None:
+    picked = st.session_state.get("window_selector")
+    if not picked:
+        st.session_state["window_selector"] = st.session_state["active_window"]
+    else:
+        st.session_state["active_window"] = picked
 
 
 def _import_uploaded_csv(spec: IndicatorSpec, uploaded) -> None:
@@ -278,15 +306,21 @@ def _import_uploaded_csv(spec: IndicatorSpec, uploaded) -> None:
     st.rerun()
 
 
-def _render_risk_card(spec: IndicatorSpec, metrics: IndicatorMetrics, payload: SeriesPayload) -> str:
+def _render_risk_card(
+    spec: IndicatorSpec,
+    metrics: IndicatorMetrics,
+    payload: SeriesPayload,
+    is_active: bool,
+) -> str:
     zone = metrics.current_zone
     accent = zone.accent
+    card_cls = "risk-card risk-card-active" if is_active else "risk-card"
 
     segments_html = []
     for z in spec.zones:
-        is_active = z.level == zone.level
-        bg = z.accent if is_active else "rgba(148, 163, 184, 0.16)"
-        opacity = "0.90" if is_active else "1"
+        z_active = z.level == zone.level
+        bg = z.accent if z_active else "rgba(148, 163, 184, 0.16)"
+        opacity = "0.90" if z_active else "1"
         segments_html.append(
             f'<div class="zone-seg" style="background:{bg};opacity:{opacity};" '
             f'title="{html.escape(z.name)} ({html.escape(z.range_label)})"></div>'
@@ -297,7 +331,7 @@ def _render_risk_card(spec: IndicatorSpec, metrics: IndicatorMetrics, payload: S
     obs_date = metrics.current_date.strftime("%d/%m/%Y")
 
     return f"""
-    <div class="risk-card">
+    <div class="{card_cls}">
         <div class="risk-card-top">
             <span class="risk-category">{html.escape(spec.risk_category)}</span>
             <span class="zone-pill" style="color:{accent};border-color:{accent}55;background:{accent}18;"
@@ -326,15 +360,16 @@ def _render_risk_card(spec: IndicatorSpec, metrics: IndicatorMetrics, payload: S
     """
 
 
-def _render_pending_card(spec: IndicatorSpec, is_missing_key: bool) -> str:
+def _render_pending_card(spec: IndicatorSpec, is_missing_key: bool, is_active: bool) -> str:
     pill_text = "Requiere FRED API Key" if is_missing_key else "Sin datos"
     msg = (
         "Configura tu clave gratuita de FRED en «⚙ Datos» o en la pestaña Crédito (o importa BAMLH0A0HYM2.csv)."
         if is_missing_key
         else "No se pudo conectar a la fuente oficial. Reintenta con el botón Refrescar."
     )
+    active_cls = " risk-card-active" if is_active else ""
     return f"""
-    <div class="risk-card risk-card-pending">
+    <div class="risk-card risk-card-pending{active_cls}">
         <div class="risk-card-top">
             <span class="risk-category">{html.escape(spec.risk_category)}</span>
             <span class="zone-pill" style="color:{PALETTE['accent']};border-color:{PALETTE['accent']}55;background:{PALETTE['accent']}18;">
@@ -400,35 +435,36 @@ def _render_fred_setup_panel(spec: IndicatorSpec, error_msg: str, key_prefix: st
 
 
 @st.fragment
-def _render_chart_section(result: LoadAllResult) -> None:
-    """Chart toolbar + chart. Runs as a fragment so switching indicator/timeframe only reruns
-    this block (header, popover and summary cards are not re-executed or re-sent)."""
+def _render_chart_section(result: LoadAllResult, rendered_card_tab: str) -> None:
+    """Chart toolbar + main regime chart.
+    Timeframe changes run inside this fragment; indicator changes sync with top cards."""
     payloads = result.payloads
-    tab_options = [spec.tab_label for spec in INDICATORS]
+
     tb_left, tb_right = st.columns([1.8, 1.0], vertical_alignment="center")
     with tb_left:
-        picked_tab = st.segmented_control(
+        st.segmented_control(
             "Indicador",
-            options=tab_options,
-            default=st.session_state["active_tab_label"],
+            options=list(TAB_OPTIONS),
             label_visibility="collapsed",
             key="indicator_selector",
+            on_change=_on_indicator_pill_change,
         )
-        if picked_tab:
-            st.session_state["active_tab_label"] = picked_tab
     with tb_right:
-        picked_window = st.segmented_control(
+        st.segmented_control(
             "Ventana temporal",
             options=list(WINDOW_OPTIONS),
-            default=st.session_state["active_window"],
             label_visibility="collapsed",
             key="window_selector",
+            on_change=_on_window_pill_change,
         )
-        if picked_window:
-            st.session_state["active_window"] = picked_window
+
+    active_tab = st.session_state["active_tab_label"]
+    if active_tab != rendered_card_tab:
+        # Sync active highlight on top summary cards when indicator changes
+        st.rerun(scope="app")
 
     active_spec = next(
-        (s for s in INDICATORS if s.tab_label == st.session_state["active_tab_label"]),
+        (s for s in INDICATORS if s.tab_label == active_tab),
         INDICATORS[0],
     )
     window_key = st.session_state["active_window"]
@@ -455,6 +491,10 @@ def main() -> None:
         st.session_state["active_tab_label"] = INDICATORS[0].tab_label
     if "active_window" not in st.session_state:
         st.session_state["active_window"] = DEFAULT_WINDOW
+    if "indicator_selector" not in st.session_state:
+        st.session_state["indicator_selector"] = st.session_state["active_tab_label"]
+    if "window_selector" not in st.session_state:
+        st.session_state["window_selector"] = st.session_state["active_window"]
 
     secret_key: str | None = None
     try:
@@ -535,27 +575,34 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-    # Top summary cards (3 columns — independent of chart timeframe)
+    active_tab = st.session_state["active_tab_label"]
+
+    # Top summary cards (3 columns — independent of chart timeframe, active card highlighted)
     st.markdown("<div style='height:0.45rem;'></div>", unsafe_allow_html=True)
     card_cols = st.columns(3, gap="medium")
     for col, spec in zip(card_cols, INDICATORS):
+        is_active = active_tab == spec.tab_label
         with col:
             if spec.key in payloads:
                 payload = payloads[spec.key]
                 metrics = _cached_metrics(spec.key, _series_token(payload), payload.series)
                 st.markdown(
-                    _render_risk_card(spec, metrics, payload),
+                    _render_risk_card(spec, metrics, payload, is_active=is_active),
                     unsafe_allow_html=True,
                 )
             else:
                 st.markdown(
-                    _render_pending_card(spec, is_missing_key=spec.key in result.missing_fred_keys),
+                    _render_pending_card(
+                        spec,
+                        is_missing_key=spec.key in result.missing_fred_keys,
+                        is_active=is_active,
+                    ),
                     unsafe_allow_html=True,
                 )
 
     # Unified chart toolbar: indicator selector (left) + timeframe selector (right)
     st.markdown('<hr class="chart-divider" />', unsafe_allow_html=True)
-    _render_chart_section(result)
+    _render_chart_section(result, rendered_card_tab=active_tab)
 
 
 if __name__ == "__main__":

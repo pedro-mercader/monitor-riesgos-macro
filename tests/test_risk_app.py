@@ -8,20 +8,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.analytics import (
-    classify_zone,
-    compute_indicator_metrics,
-    compute_joint_analytics,
-    filter_window,
-)
-from src.charts import (
-    build_correlation_heatmap,
-    build_distribution_chart,
-    build_joint_percentile_chart,
-    build_regime_timeseries_chart,
-    build_rolling_correlation_chart,
-    build_zone_occupancy_chart,
-)
+from src.analytics import classify_zone, compute_indicator_metrics, filter_window
+from src.charts import build_regime_timeseries_chart
 from src.config import INDICATOR_BY_KEY, INDICATORS
 from src.data_loader import (
     DataLoadError,
@@ -272,35 +260,113 @@ class TestAnalyticsAndCharts:
         for spec in INDICATORS:
             s = series_map[spec.key]
             win = filter_window(s, "1A")
-            m = compute_indicator_metrics(spec, s, win)
-            assert 0.0 <= m.percentile_all <= 100.0
+            m = compute_indicator_metrics(spec, s)
             assert 0.0 <= m.zone_position_pct <= 100.0
-            assert m.days_in_current_zone >= 1
-            assert sum(o.pct_window for o in m.occupancy) == pytest.approx(100.0, abs=0.01)
+            assert m.delta_1m is not None
+            assert m.delta_1y is not None
 
-            fig_ts = build_regime_timeseries_chart(spec, win, m)
-            fig_dist = build_distribution_chart(spec, win, m)
-            fig_occ = build_zone_occupancy_chart(spec, m)
-            assert len(fig_ts.data) == 2
-            assert len(fig_dist.data) == 1
-            assert len(fig_occ.data) == 1
+            fig = build_regime_timeseries_chart(spec, win, m)
+            assert len(fig.data) == 2
+            assert fig.layout.separators == ",."
+            assert fig.layout.dragmode is False
+            assert fig.layout.xaxis.fixedrange is True
+            assert fig.layout.yaxis.fixedrange is True
+            ann_texts = [a.text for a in fig.layout.annotations]
+            assert spec.equilibrium_label in ann_texts
+            assert pd.Timestamp(fig.layout.xaxis.range[1]) > win.index[-1]
+            if spec.key == "eur_usd":
+                assert fig.layout.yaxis.tickformat == ".3f"
 
-    def test_joint_analytics_3_and_2_factors(self) -> None:
-        series_map = self._sample_series()
-        joint3 = compute_joint_analytics(series_map, "3A")
-        assert joint3.corr_changes.shape == (3, 3)
-        assert joint3.corr_levels.shape == (3, 3)
-        assert not joint3.rolling_corr_60d.empty
 
-        fig_pct = build_joint_percentile_chart(joint3.percentiles_window)
-        fig_hm = build_correlation_heatmap(joint3.corr_changes)
-        fig_roll = build_rolling_correlation_chart(joint3.rolling_corr_60d)
-        assert len(fig_pct.data) == 3
-        assert len(fig_hm.data) == 1
-        assert len(fig_roll.data) == 3
+class TestSeedSnapshotAndCallback:
+    def test_seed_snapshot_used_on_empty_cache_and_cache_overrides_seed(self, tmp_path: Path) -> None:
+        from datetime import datetime, timezone
 
-        # 2-factor partial mode (e.g., before FRED_API_KEY is entered)
-        partial = {k: v for k, v in series_map.items() if k != "hy_oas"}
-        joint2 = compute_joint_analytics(partial, "3A")
-        assert joint2.corr_changes.shape == (2, 2)
-        assert len(joint2.rolling_corr_60d.columns) == 1
+        import src.data_loader as dl
+
+        cache_dir = tmp_path / "cache"
+        seed_dir = tmp_path / "seed"
+        spec = INDICATOR_BY_KEY["real_yield_20y"]
+        idx = pd.date_range("2025-01-02", periods=6, freq="B")
+        now = datetime.now(timezone.utc)
+
+        seed_series = pd.Series([1.50, 1.55, 1.60, 1.62, 1.65, 1.70], index=idx)
+        dl._save_to_cache(seed_dir, spec.key, seed_series, "Seed US Treasury", now)
+
+        # Empty cache_dir -> served directly from fresh seed without hitting upstream fetcher
+        from_seed = load_indicator(
+            spec,
+            force_refresh=False,
+            cache_dir=cache_dir,
+            seed_dir=seed_dir,
+            treasury_fetcher=lambda col: (_ for _ in ()).throw(AssertionError("Should use seed")),
+        )
+        assert from_seed.from_cache
+        assert from_seed.series.iloc[-1] == pytest.approx(1.70)
+
+        # Newer file in cache_dir takes precedence over seed_dir
+        newer_series = pd.Series([1.80, 1.85, 1.90, 1.92, 1.95, 2.05], index=idx)
+        dl._save_to_cache(cache_dir, spec.key, newer_series, "Live Cache", now)
+        from_cache = load_indicator(
+            spec,
+            force_refresh=False,
+            cache_dir=cache_dir,
+            seed_dir=seed_dir,
+            treasury_fetcher=lambda col: (_ for _ in ()).throw(AssertionError("Should use cache")),
+        )
+        assert from_cache.series.iloc[-1] == pytest.approx(2.05)
+
+    def test_background_refresh_invokes_completion_callback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+        from datetime import datetime, timedelta, timezone
+
+        import src.data_loader as dl
+
+        idx = pd.date_range("2025-01-02", periods=5, freq="B")
+        stale_ts = datetime.now(timezone.utc) - timedelta(hours=12)
+        for spec in INDICATORS:
+            dl._save_to_cache(tmp_path, spec.key, pd.Series(np.linspace(1.0, 1.5, 5), index=idx), "stale", stale_ts)
+
+        notified: list[str] = []
+        done = threading.Event()
+
+        monkeypatch.setattr(dl, "load_indicator", lambda spec, **kw: None)
+
+        def on_bg(key: str) -> None:
+            notified.append(key)
+            if len(notified) == len(INDICATORS):
+                done.set()
+
+        dl.load_all_indicators(cache_dir=tmp_path, ttl_hours=6.0, on_background_refresh=on_bg)
+        assert done.wait(5.0)
+        assert sorted(notified) == sorted(s.key for s in INDICATORS)
+
+
+class TestStreamlitAppUI:
+    def test_app_minimal_layout_tabs_and_deselection_guard(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        at = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "app.py"), default_timeout=15)
+        at.run()
+        assert not at.exception
+        assert len(at.expander) == 0
+        assert at.session_state["active_window"] == "1A"
+        assert at.session_state["window_selector"] == "1A"
+
+        # Indicator selector has strictly the 3 macro indicators (no Visión Conjunta)
+        selector = at.button_group(key="indicator_selector")
+        assert list(selector.options) == [s.tab_label for s in INDICATORS]
+
+        # Switching indicator updates active_tab_label and keeps the UI clean
+        eur_label = INDICATOR_BY_KEY["eur_usd"].tab_label
+        selector.select(eur_label).run()
+        assert not at.exception
+        assert at.session_state["active_tab_label"] == eur_label
+        assert at.session_state["indicator_selector"] == eur_label
+
+        # Switching timeframe stays inside the fragment without errors
+        at.button_group(key="window_selector").select("5A").run()
+        assert not at.exception
+        assert at.session_state["active_window"] == "5A"

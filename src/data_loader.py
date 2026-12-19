@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from src.config import BASE_DIR, CACHE_DIR, CACHE_TTL_HOURS, INDICATORS, IndicatorSpec
+from src.config import BASE_DIR, CACHE_DIR, CACHE_TTL_HOURS, INDICATORS, SEED_DIR, IndicatorSpec
 
 TREASURY_REAL_YIELD_URL = (
     "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
@@ -287,11 +287,8 @@ def _save_to_cache(
     os.replace(tmp_meta, meta_path)
 
 
-def _load_from_cache(
-    cache_dir: Path,
-    key: str,
-) -> tuple[pd.Series, str, datetime] | None:
-    parquet_path, meta_path = _cache_paths(cache_dir, key)
+def _read_snapshot_files(directory: Path, key: str) -> tuple[pd.Series, str, datetime] | None:
+    parquet_path, meta_path = _cache_paths(directory, key)
     if not parquet_path.exists() or not meta_path.exists():
         return None
     try:
@@ -309,6 +306,26 @@ def _load_from_cache(
         return series, source_label, fetched_at
     except Exception:
         return None
+
+
+def _resolve_seed_dir(cache_dir: Path, seed_dir: Path | None) -> Path | None:
+    if seed_dir is not None:
+        return seed_dir
+    return SEED_DIR if cache_dir == CACHE_DIR else None
+
+
+def _load_from_cache(
+    cache_dir: Path,
+    key: str,
+    seed_dir: Path | None = None,
+) -> tuple[pd.Series, str, datetime] | None:
+    snapshot = _read_snapshot_files(cache_dir, key)
+    if snapshot is not None:
+        return snapshot
+    effective_seed = _resolve_seed_dir(cache_dir, seed_dir)
+    if effective_seed is not None:
+        return _read_snapshot_files(effective_seed, key)
+    return None
 
 
 def import_csv_to_cache(
@@ -349,14 +366,15 @@ def load_indicator(
     force_refresh: bool = False,
     fred_api_key: str | None = None,
     cache_dir: Path = CACHE_DIR,
+    seed_dir: Path | None = None,
     ttl_hours: float = CACHE_TTL_HOURS,
     treasury_fetcher: Callable[[str], pd.Series] | None = None,
     ecb_fetcher: Callable[[str, float], pd.Series] | None = None,
     fred_api_fetcher: Callable[[str, str, float], pd.Series] | None = None,
 ) -> SeriesPayload:
-    """Load a single indicator using disk cache, official APIs, and graceful fallbacks."""
+    """Load a single indicator using disk cache (or versioned seed), official APIs, and graceful fallbacks."""
     now = datetime.now(timezone.utc)
-    cached = _load_from_cache(cache_dir, spec.key)
+    cached = _load_from_cache(cache_dir, spec.key, seed_dir=seed_dir)
     api_key = resolve_fred_api_key(fred_api_key)
 
     if not force_refresh and cached is not None:
@@ -470,7 +488,9 @@ def _refresh_in_background(
     *,
     fred_api_key: str | None,
     cache_dir: Path,
+    seed_dir: Path | None,
     ttl_hours: float,
+    on_complete: Callable[[str], None] | None = None,
 ) -> bool:
     """Fire-and-forget live refresh of one indicator into the disk cache (deduplicated per key)."""
     with _BG_REFRESH_LOCK:
@@ -485,8 +505,14 @@ def _refresh_in_background(
                 force_refresh=True,
                 fred_api_key=fred_api_key,
                 cache_dir=cache_dir,
+                seed_dir=seed_dir,
                 ttl_hours=ttl_hours,
             )
+            if on_complete is not None:
+                try:
+                    on_complete(spec.key)
+                except Exception:
+                    pass
         except Exception:
             pass  # Keep serving the existing snapshot; next cycle will retry
         finally:
@@ -503,13 +529,15 @@ def _load_indicator_fast(
     force_refresh: bool,
     fred_api_key: str | None,
     cache_dir: Path,
+    seed_dir: Path | None,
     ttl_hours: float,
     stale_while_revalidate: bool,
     max_stale_hours: float,
+    on_background_refresh: Callable[[str], None] | None = None,
 ) -> SeriesPayload:
     """Serve from disk when possible (fresh, or moderately stale + background refresh); else block."""
     if stale_while_revalidate and not force_refresh:
-        cached = _load_from_cache(cache_dir, spec.key)
+        cached = _load_from_cache(cache_dir, spec.key, seed_dir=seed_dir)
         if cached is not None:
             c_series, c_source, c_fetched = cached
             now = datetime.now(timezone.utc)
@@ -517,7 +545,12 @@ def _load_indicator_fast(
             if fresh or _is_cache_fresh(c_fetched, max_stale_hours, now):
                 if not fresh:
                     _refresh_in_background(
-                        spec, fred_api_key=fred_api_key, cache_dir=cache_dir, ttl_hours=ttl_hours
+                        spec,
+                        fred_api_key=fred_api_key,
+                        cache_dir=cache_dir,
+                        seed_dir=seed_dir,
+                        ttl_hours=ttl_hours,
+                        on_complete=on_background_refresh,
                     )
                 return SeriesPayload(
                     indicator_key=spec.key,
@@ -532,6 +565,7 @@ def _load_indicator_fast(
         force_refresh=force_refresh,
         fred_api_key=fred_api_key,
         cache_dir=cache_dir,
+        seed_dir=seed_dir,
         ttl_hours=ttl_hours,
     )
 
@@ -541,9 +575,11 @@ def load_all_indicators(
     force_refresh: bool = False,
     fred_api_key: str | None = None,
     cache_dir: Path = CACHE_DIR,
+    seed_dir: Path | None = None,
     ttl_hours: float = CACHE_TTL_HOURS,
     stale_while_revalidate: bool = True,
     max_stale_hours: float = MAX_STALE_SERVE_HOURS,
+    on_background_refresh: Callable[[str], None] | None = None,
 ) -> LoadAllResult:
     """Load all 3 macro risk indicators concurrently without failing the whole app on 1 missing key."""
     payloads: dict[str, SeriesPayload] = {}
@@ -558,9 +594,11 @@ def load_all_indicators(
                 force_refresh=force_refresh,
                 fred_api_key=fred_api_key,
                 cache_dir=cache_dir,
+                seed_dir=seed_dir,
                 ttl_hours=ttl_hours,
                 stale_while_revalidate=stale_while_revalidate,
                 max_stale_hours=max_stale_hours,
+                on_background_refresh=on_background_refresh,
             )
             for spec in INDICATORS
         }
