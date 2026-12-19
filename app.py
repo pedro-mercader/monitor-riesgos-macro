@@ -10,7 +10,7 @@ import streamlit as st
 
 from src.analytics import IndicatorMetrics, compute_indicator_metrics, filter_window
 from src.charts import PLOTLY_CONFIG, build_regime_timeseries_chart
-from src.config import DEFAULT_WINDOW, INDICATOR_BY_KEY, INDICATORS, PALETTE, WINDOW_OPTIONS, IndicatorSpec
+from src.config import BASE_DIR, DEFAULT_WINDOW, INDICATOR_BY_KEY, INDICATORS, PALETTE, WINDOW_OPTIONS, IndicatorSpec
 from src.data_loader import (
     LoadAllResult,
     SeriesPayload,
@@ -20,9 +20,11 @@ from src.data_loader import (
     save_fred_api_key_to_env,
 )
 
+_FAVICON_PATH = BASE_DIR / "assets" / "favicon.png"
+
 st.set_page_config(
     page_title="Monitor de Riesgos Macro",
-    page_icon="◈",
+    page_icon=str(_FAVICON_PATH) if _FAVICON_PATH.exists() else "📈",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
