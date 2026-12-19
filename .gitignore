@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/cache/
+.env
+.streamlit/secrets.toml
+*.pdf
+.venv/
+venv/
+.DS_Store
