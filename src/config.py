@@ -137,52 +137,52 @@ INDICATORS: tuple[IndicatorSpec, ...] = (
                 low=None,
                 high=0.00,
                 portfolio_implication=(
-                    "Bonos largos caros en términos reales; alta vulnerabilidad de duración "
-                    "ante cualquier normalización de tipos."
+                    "Duración muy cara y asimetría desfavorable: evitar tramos largos "
+                    "y concentrar la renta fija en plazos cortos o liquidez."
                 ),
             ),
             ZoneSpec(
                 level=2,
-                name="Condiciones acomodaticias",
+                name="Tipos reales bajos",
                 range_label="0,00% – 1,00%",
                 low=0.00,
                 high=1.00,
                 portfolio_implication=(
-                    "Coste de oportunidad bajo para activos de riesgo; rentabilidad real futura "
-                    "muy limitada en bonos soberanos largos."
+                    "Prima real escasa en tramos largos; conviene infraponderar duración "
+                    "y exigir mayor selectividad frente a activos de riesgo."
                 ),
             ),
             ZoneSpec(
                 level=3,
-                name="Banda de equilibrio estructural",
+                name="Equilibrio estructural (r*)",
                 range_label="1,00% – 1,80%",
                 low=1.00,
                 high=1.80,
                 portfolio_implication=(
-                    "Valoración justa: los TIPS a 20 años preservan poder adquisitivo y ofrecen "
-                    "una prima real razonable sin exceso de restricción."
+                    "Valoración justa: los TIPS largos preservan poder adquisitivo "
+                    "con prima real razonable; mantener duración neutral en cartera."
                 ),
             ),
             ZoneSpec(
                 level=4,
-                name="Política restrictiva",
+                name="Tipos reales restrictivos",
                 range_label="1,80% – 2,50%",
                 low=1.80,
                 high=2.50,
                 portfolio_implication=(
-                    "Punto de entrada muy atractivo para asegurar rentabilidad real a largo plazo; "
-                    "mayor presión sobre valoraciones de renta variable."
+                    "Entrada atractiva para alargar duración en TIPS; en bonos nominales "
+                    "vigilar expectativas de inflación y presión sobre múltiplos bursátiles."
                 ),
             ),
             ZoneSpec(
                 level=5,
-                name="Estrés de liquidez / Restricción extrema",
+                name="Restricción severa / Prima máxima",
                 range_label="> 2,50%",
                 low=2.50,
                 high=None,
                 portfolio_implication=(
-                    "Oportunidad histórica para fijar rentas reales elevadas durante dos décadas "
-                    "con alta asimetría favorable si los tipos ceden."
+                    "Oportunidad histórica para fijar rentas reales altas en TIPS escalonando "
+                    "compras, asumiendo volatilidad temporal si la prima fiscal repunta."
                 ),
             ),
         ),
@@ -204,61 +204,61 @@ INDICATORS: tuple[IndicatorSpec, ...] = (
         value_scale=100.0,  # FRED publishes in percentage points; convert to basis points
         equilibrium_ref=450.0,
         equilibrium_label="Mediana histórica (~450 pb)",
-        secondary_ref_line=(800.0, "Referencia estrés agudo (800 pb)"),
+        secondary_ref_line=(1000.0, "Pánico sistémico (1.000 pb)"),
         zones=(
             ZoneSpec(
                 level=1,
-                name="Complacencia extrema",
-                range_label="< 325 pb",
+                name="Complacencia / Spreads mínimos",
+                range_label="< 300 pb",
                 low=None,
-                high=325.0,
+                high=300.0,
                 portfolio_implication=(
-                    "Asimetría desfavorable: escaso margen de compresión adicional y alta "
-                    "vulnerabilidad ante cualquier repunte de volatilidad."
+                    "Asimetría muy desfavorable: riesgo de crédito mal pagado; priorizar "
+                    "Treasuries o Investment Grade de calidad frente a High Yield."
                 ),
             ),
             ZoneSpec(
                 level=2,
-                name="Expansión / Ciclo maduro",
-                range_label="325 – 400 pb",
-                low=325.0,
+                name="Spreads estrechos / Ciclo maduro",
+                range_label="300 – 400 pb",
+                low=300.0,
                 high=400.0,
                 portfolio_implication=(
-                    "El retorno proviene principalmente del devengo del cupón (carry); "
-                    "conviene priorizar calidad crediticia (IG o tramos BB)."
+                    "Retorno limitado al devengo del cupón (carry) con poco margen de "
+                    "compresión; priorizar calidad crediticia (IG o tramos BB)."
                 ),
             ),
             ZoneSpec(
                 level=3,
-                name="Zona de equilibrio histórico",
+                name="Equilibrio histórico",
                 range_label="400 – 500 pb",
                 low=400.0,
                 high=500.0,
                 portfolio_implication=(
-                    "Zona de valoración equilibrada; prima de riesgo adecuada para mantener "
-                    "exposición estratégica a crédito corporativo."
+                    "Prima por impago equilibrada; compensación justa para mantener "
+                    "una asignación estratégica neutral en crédito corporativo."
                 ),
             ),
             ZoneSpec(
                 level=4,
-                name="Desaceleración / Estrés",
-                range_label="500 – 700 pb",
+                name="Estrés de crédito / Desaceleración",
+                range_label="500 – 800 pb",
                 low=500.0,
-                high=700.0,
+                high=800.0,
                 portfolio_implication=(
-                    "Punto de entrada atractivo a medio plazo (2–3 años); el elevado diferencial "
-                    "absorbe pérdidas por impago y ofrece potencial de ganancia de capital."
+                    "Diferencial atractivo a 2–3 años que absorbe un repunte moderado "
+                    "de impagos; iniciar acumulación escalonada evitando los tramos CCC."
                 ),
             ),
             ZoneSpec(
                 level=5,
-                name="Capitulación / Crisis",
-                range_label="> 700 pb",
-                low=700.0,
+                name="Capitulación / Dislocación",
+                range_label="> 800 pb",
+                low=800.0,
                 high=None,
                 portfolio_implication=(
-                    "Oportunidad histórica de retorno asimétrico al alza una vez estabilizada "
-                    "la liquidez, aunque con alta volatilidad a corto plazo."
+                    "Oportunidad histórica con retorno futuro similar a renta variable; "
+                    "sobreponderar por tramos asumiendo alta volatilidad e impagos a corto plazo."
                 ),
             ),
         ),
@@ -278,63 +278,63 @@ INDICATORS: tuple[IndicatorSpec, ...] = (
         primary_source_label="BCE (EXR)",
         fallback_series_id="DEXUSEU",
         value_scale=1.0,
-        equilibrium_ref=1.18,
-        equilibrium_label="Media estructural PPA (~1,18)",
+        equilibrium_ref=1.15,
+        equilibrium_label="Equilibrio estructural (~1,15)",
         secondary_ref_line=(1.00, "Paridad (1,00)"),
         zones=(
             ZoneSpec(
                 level=1,
-                name="Euro muy débil",
-                range_label="< 1,05",
+                name="USD muy caro / Euro muy débil",
+                range_label="< 1,04",
                 low=None,
-                high=1.05,
+                high=1.04,
                 portfolio_implication=(
-                    "El dólar cotiza muy caro; el riesgo de reversión a la media "
-                    "(apreciación futura del EUR) es elevado."
+                    "Alto riesgo de reversión al alza del EUR; cubrir divisa en renta fija USD "
+                    "y valorar cobertura parcial en renta variable pese al coste de tipos."
                 ),
             ),
             ZoneSpec(
                 level=2,
-                name="Euro moderadamente débil",
-                range_label="1,05 – 1,13",
-                low=1.05,
-                high=1.13,
+                name="USD caro / Euro débil",
+                range_label="1,04 – 1,11",
+                low=1.04,
+                high=1.11,
                 portfolio_implication=(
-                    "Territorio neutro-bajo; punto de partida razonable a largo plazo, "
-                    "aunque aún con margen de oscilación."
+                    "Viento en contra cambiario probable a medio plazo; cubrir renta fija en USD "
+                    "y limitar el dólar descubierto a su rol refugio en renta variable."
                 ),
             ),
             ZoneSpec(
                 level=3,
-                name="Banda de equilibrio estructural",
-                range_label="1,13 – 1,22",
-                low=1.13,
-                high=1.22,
+                name="Equilibrio estructural",
+                range_label="1,11 – 1,18",
+                low=1.11,
+                high=1.18,
                 portfolio_implication=(
-                    "Zona de valoración justa; el impacto cambiario esperado a largo plazo "
-                    "tiende a ser más simétrico."
+                    "Valoración cambiaria simétrica; política estándar: cubrir renta fija USD "
+                    "para evitar volatilidad y dejar renta variable sin cubrir como refugio."
                 ),
             ),
             ZoneSpec(
                 level=4,
-                name="Euro moderadamente fuerte",
-                range_label="1,22 – 1,30",
-                low=1.22,
-                high=1.30,
+                name="USD barato / Euro fuerte",
+                range_label="1,18 – 1,25",
+                low=1.18,
+                high=1.25,
                 portfolio_implication=(
-                    "El dólar resulta barato en términos históricos; ofrece potencial viento "
-                    "de cola si el USD rebota."
+                    "Colchón cambiario favorable a medio plazo; momento atractivo para acumular "
+                    "activos en USD sin cubrir y reducir coberturas tácticas."
                 ),
             ),
             ZoneSpec(
                 level=5,
-                name="Euro muy fuerte",
-                range_label="> 1,30",
-                low=1.30,
+                name="USD muy barato / Euro muy fuerte",
+                range_label="> 1,25",
+                low=1.25,
                 high=None,
                 portfolio_implication=(
-                    "Momento históricamente favorable para asumir exposición a USD sin cubrir "
-                    "o reducir coberturas de divisa."
+                    "Asimetría muy favorable a favor del dólar; maximizar exposición a USD sin cubrir "
+                    "(incluso en tramos de renta fija) eliminando costes de cobertura."
                 ),
             ),
         ),
