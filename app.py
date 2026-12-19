@@ -292,8 +292,6 @@ def _render_risk_card(spec: IndicatorSpec, metrics: IndicatorMetrics, payload: S
 
     delta_1m = spec.format_delta(metrics.delta_1m)
     delta_1y = spec.format_delta(metrics.delta_1y)
-    pct_label = f"P{metrics.percentile_all:.0f}"
-    pct_title = f"Percentil sobre histórico disponible (desde {metrics.history_start.strftime('%Y')})"
     obs_date = metrics.current_date.strftime("%d/%m/%Y")
 
     return f"""
@@ -311,7 +309,6 @@ def _render_risk_card(spec: IndicatorSpec, metrics: IndicatorMetrics, payload: S
             <div class="risk-meta-inline">
                 <span>1M {html.escape(delta_1m)}</span>
                 <span>1A {html.escape(delta_1y)}</span>
-                <span style="color:{PALETTE['text']};font-weight:600;" title="{html.escape(pct_title)}">{pct_label}</span>
             </div>
         </div>
         <div class="zone-gauge-wrap">
